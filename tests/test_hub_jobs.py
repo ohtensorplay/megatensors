@@ -68,7 +68,7 @@ def test_native_jobs_client_uses_worker_routes_and_typed_responses(monkeypatch):
     calls: list[tuple[str, str, dict[str, Any]]] = []
 
     class RecordingClient(MegaHubClient):
-        def _request_json(self, method, path, **kwargs):  # type: ignore[override]
+        def _request_json_value(self, method, path, **kwargs):  # type: ignore[override]
             calls.append((method, path, kwargs))
             if path == "/api/jobs/hardware":
                 return [{
@@ -124,6 +124,8 @@ def test_native_jobs_client_uses_worker_routes_and_typed_responses(monkeypatch):
                 "timeoutSeconds": "5m",
                 "namespace": "research",
             },
+            "data": None,
+            "headers": None,
             "auth": True,
         },
     )
@@ -162,7 +164,7 @@ def test_native_jobs_client_keeps_single_status_and_command_as_single_values():
     calls: list[tuple[str, str]] = []
 
     class RecordingClient(MegaHubClient):
-        def _request_json(self, method, path, **_kwargs):  # type: ignore[override]
+        def _request_json_value(self, method, path, **_kwargs):  # type: ignore[override]
             calls.append((method, path))
             return {"jobs": []}
 
@@ -184,3 +186,42 @@ def test_native_jobs_stream_keeps_cursor_events_internal():
     ]
 
     assert list(_iter_sse_data(stream)) == ['{"message":"hello"}']
+
+
+def test_jobs_hardware_accepts_json_array_response(monkeypatch):
+    client = MegaHubClient(endpoint="https://hub.example.test", token="token")
+    payload = [{
+        "name": "cpu-nano",
+        "prettyName": "CPU Nano",
+        "cpu": "0.25 vCPU",
+        "ram": "256 MB RAM + 256 MB swap",
+        "ephemeralStorage": None,
+        "accelerator": None,
+        "unitCostMicroUSD": 167,
+        "unitCostUSD": 0.000167,
+        "unitLabel": "minute",
+    }]
+    monkeypatch.setattr(client, "_request", lambda method, path, **_: json.dumps(payload).encode())
+    assert client.list_jobs_hardware()[0].ram == "256 MB RAM + 256 MB swap"
+
+
+def test_fetch_job_logs_pages_large_tail(monkeypatch):
+    paths: list[str] = []
+    pages = [
+        [("log", "first"), ("cursor", json.dumps({"nextPageToken": "t1"}))],
+        [("log", "second"), ("cursor", json.dumps({"nextPageToken": "t2"}))],
+        [("cursor", json.dumps({"nextPageToken": "t3"}))],
+    ]
+
+    def fake_stream(_client, path, *, timeout):
+        paths.append(path)
+        return iter(pages[len(paths) - 1])
+
+    monkeypatch.setattr("megatensors._jobs_client._stream_sse_events", fake_stream)
+    client = MegaHubClient(endpoint="https://hub.example.test", token="token")
+    assert list(client.fetch_job_logs("job-x", tail=500)) == ["first", "second"]
+    assert paths == [
+        "/api/jobs/job-x/logs?follow=false&tail=200",
+        "/api/jobs/job-x/logs?follow=false&page_token=t1&tail=200",
+        "/api/jobs/job-x/logs?follow=false&page_token=t2&tail=200",
+    ]

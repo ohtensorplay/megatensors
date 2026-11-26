@@ -11,6 +11,8 @@ from megatensors._hub._jobs_api import JobHardwareInfo, JobInfo, ScheduledJobInf
 from megatensors._hub._space_api import Volume
 
 JOB_FLAVOR = "cpu-nano"
+# Retained log streams are paged by the runner; a single page never exceeds this.
+MAX_JOB_LOG_PAGE_SIZE = 200
 
 
 class JobsClientMixin:
@@ -89,14 +91,46 @@ class JobsClientMixin:
         """Yield SSE log lines from a retained Job container."""
         if tail is not None and (not isinstance(tail, int) or isinstance(tail, bool) or not 1 <= tail <= 5_000):
             raise ValueError("tail must be between 1 and 5000")
-        query = [("follow", "true" if follow else "false")]
-        if tail is not None:
-            query.append(("tail", str(tail)))
-        yield from _stream_sse(
-            self,
-            _query_path(f"/api/jobs/{_quote_id(job_id)}/logs", query),
-            timeout=3_700 if follow else 120,
-        )
+        path = f"/api/jobs/{_quote_id(job_id)}/logs"
+        if follow:
+            query = [("follow", "true")]
+            if tail is not None:
+                query.append(("tail", str(tail)))
+            yield from _stream_sse(self, _query_path(path, query), timeout=3_700)
+            return
+        # The runner caps each page (currently 200 lines), so walk cursor pages
+        # instead of asking for a page size the API will reject.
+        remaining = tail
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        while True:
+            query = [("follow", "false")]
+            if page_token:
+                query.append(("page_token", page_token))
+            if remaining is not None:
+                query.append(("tail", str(min(remaining, MAX_JOB_LOG_PAGE_SIZE))))
+            next_token: str | None = None
+            lines = 0
+            for event, data in _stream_sse_events(self, _query_path(path, query), timeout=120):
+                if event == "cursor":
+                    try:
+                        payload = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(payload, dict):
+                        token = payload.get("nextPageToken")
+                        next_token = token if isinstance(token, str) and token else None
+                    continue
+                yield data
+                lines += 1
+                if remaining is not None:
+                    remaining -= 1
+            if remaining is not None and remaining <= 0:
+                return
+            if lines == 0 or not next_token or next_token in seen_tokens:
+                return
+            seen_tokens.add(next_token)
+            page_token = next_token
 
     def fetch_job_metrics(
         self,
@@ -148,7 +182,7 @@ class JobsClientMixin:
 
     def list_jobs_hardware(self) -> list[JobHardwareInfo]:
         """List hardware flavors enabled by the native runner."""
-        data = self._request_json("GET", "/api/jobs/hardware", auth=True)
+        data = self._request_json_value("GET", "/api/jobs/hardware", auth=True)
         hardware = data if isinstance(data, list) else data.get("hardware", [])
         return [JobHardwareInfo(**item) for item in hardware]
 
@@ -323,6 +357,13 @@ def _quote_id(value: str) -> str:
 
 
 def _stream_sse(client: Any, path: str, *, timeout: float) -> Iterator[str]:
+    """Yield payloads from data events while keeping protocol events internal."""
+    for event, data in _stream_sse_events(client, path, timeout=timeout):
+        if event != "cursor":
+            yield data
+
+
+def _stream_sse_events(client: Any, path: str, *, timeout: float) -> Iterator[tuple[str, str]]:
     from megatensors.hub import MegaHubError
 
     if not client.token:
@@ -345,15 +386,15 @@ def _stream_sse(client: Any, path: str, *, timeout: float) -> Iterator[str]:
             except Exception:
                 pass
             raise MegaHubError(f"{response.status} {message}", status_code=response.status, method="GET", url=client.endpoint + path)
-        yield from _iter_sse_data(iter(response.readline, b""))
+        yield from _iter_sse_events(iter(response.readline, b""))
     except OSError as error:
         raise MegaHubError(str(error), method="GET", url=client.endpoint + path) from error
     finally:
         conn.close()
 
 
-def _iter_sse_data(lines: Iterable[bytes]) -> Iterator[str]:
-    """Yield payloads from data events while keeping protocol cursor events internal."""
+def _iter_sse_events(lines: Iterable[bytes]) -> Iterator[tuple[str, str]]:
+    """Yield ``(event, data)`` pairs from an SSE stream."""
     event = ""
     for raw in lines:
         line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -361,5 +402,12 @@ def _iter_sse_data(lines: Iterable[bytes]) -> Iterator[str]:
             event = ""
         elif line.startswith("event:"):
             event = line[6:].strip()
-        elif line.startswith("data:") and event != "cursor":
-            yield line[5:].lstrip()
+        elif line.startswith("data:"):
+            yield event or "message", line[5:].lstrip()
+
+
+def _iter_sse_data(lines: Iterable[bytes]) -> Iterator[str]:
+    """Yield payloads from data events while keeping protocol cursor events internal."""
+    for event, data in _iter_sse_events(lines):
+        if event != "cursor":
+            yield data

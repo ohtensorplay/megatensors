@@ -1708,6 +1708,27 @@ class MegaHubClient(JobsClientMixin):
         )
         return target
 
+    def _request_json_value(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Optional[Mapping[str, Any]] = None,
+        data: Any = None,
+        headers: Optional[Mapping[str, str]] = None,
+        auth: bool = False,
+    ) -> Any:
+        """Parse a JSON response that may be either an object or an array."""
+        body = data
+        req_headers = dict(headers or {})
+        if json_body is not None:
+            body = json.dumps(json_body).encode("utf-8")
+            req_headers["Content-Type"] = "application/json"
+        raw = self._request(method, path, data=body, headers=req_headers, auth=auth)
+        if not raw:
+            return {}
+        return json.loads(raw.decode("utf-8"))
+
     def _request_json(
         self,
         method: str,
@@ -1718,15 +1739,14 @@ class MegaHubClient(JobsClientMixin):
         headers: Optional[Mapping[str, str]] = None,
         auth: bool = False,
     ) -> Mapping[str, Any]:
-        body = data
-        req_headers = dict(headers or {})
-        if json_body is not None:
-            body = json.dumps(json_body).encode("utf-8")
-            req_headers["Content-Type"] = "application/json"
-        raw = self._request(method, path, data=body, headers=req_headers, auth=auth)
-        if not raw:
-            return {}
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = self._request_json_value(
+            method,
+            path,
+            json_body=json_body,
+            data=data,
+            headers=headers,
+            auth=auth,
+        )
         if not isinstance(parsed, dict):
             raise MegaHubError("expected JSON object response")
         return parsed

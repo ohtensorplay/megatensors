@@ -254,34 +254,24 @@ def test_space_hardware_uses_hf_compatibility_identifiers_but_not_as_a_mega_cata
     assert "gpu-nano" not in {hardware.value for hardware in SpaceHardware}
 
 
-def test_spaces_ssh_dry_run_uses_access_proxy_and_safe_argv_payload(monkeypatch):
-    class FakeSpaceApi:
-        def space_info(self, repo_id):
-            assert repo_id == "mega/demo"
-            return SimpleNamespace(
-                runtime=SimpleNamespace(dev_mode=True),
-                subdomain="space-demo",
-            )
-
-    monkeypatch.setattr(models, "_space_api", lambda token: FakeSpaceApi())
-    monkeypatch.setattr(models.shutil, "which", lambda name: "/usr/bin/cloudflared")
+def test_spaces_ssh_dry_run_prints_token_authenticated_http_calls(monkeypatch):
+    monkeypatch.setattr(
+        models,
+        "MegaHubClient",
+        lambda *, token: SimpleNamespace(endpoint="https://mega.test", token="test-token"),
+    )
     result = CliRunner().invoke(
         models.spaces_cli,
         ["ssh", "mega/demo", "--dry-run", "python", "-V"],
     )
 
     assert result.exit_code == 0, result.output
-    command = shlex.split(result.output.strip())
-    assert command[:5] == [
-        "ssh", "-o", "ProxyCommand=/usr/bin/cloudflared access ssh --hostname %h",
-        "-o", "RequestTTY=force",
-    ]
-    assert command[-2] == "mega-spaces@ssh.mega.space"
-    payload = command[-1] + "=" * (-len(command[-1]) % 4)
-    assert json.loads(base64.urlsafe_b64decode(payload)) == {
-        "repo_id": "mega/demo",
-        "command": ["python", "-V"],
-    }
+    assert "POST https://mega.test/api/spaces/ssh-session" in result.output
+    assert "GET  https://mega.test/api/spaces/ssh/stream?ticket=<ticket>" in result.output
+    assert "POST https://mega.test/api/spaces/ssh/input?ticket=<ticket>" in result.output
+    assert '"repo_id":"mega/demo"' in result.output
+    assert '"command":["python","-V"]' in result.output
+    assert "cloudflared" not in result.output
 
 
 def test_spaces_secrets_and_variables_never_print_secret_values(monkeypatch):

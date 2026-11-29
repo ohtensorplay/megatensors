@@ -3,8 +3,6 @@
 """Typed repository and runtime commands for MEGA models, datasets, and Spaces."""
 
 import itertools
-import base64
-import json
 import os
 import shlex
 import shutil
@@ -14,8 +12,6 @@ import tempfile
 from collections import deque
 from pathlib import Path
 from typing import Annotated, Any
-
-import click
 
 from megatensors._hub.errors import CLIError
 from megatensors._hub.mega_api import MegaApi
@@ -31,6 +27,7 @@ from megatensors.hub import MegaHubClient
 from ._cli_utils import RepoIdArg, RevisionOpt, TokenOpt, typer_factory
 from ._framework import Argument, Option
 from ._output import out
+from ._shell_session import run_shell_session, terminal_size
 from .jobs_support import key_value_entries
 from .download import run_download
 from .upload import run_upload
@@ -732,12 +729,12 @@ def space_volumes_delete(
 def spaces_ssh(
     repo_id: RepoIdArg,
     remote_command: Annotated[list[str] | None, Argument(help="Optional command to run instead of an interactive shell.")] = None,
-    identity_file: Annotated[Path | None, Option("-i", "--identity-file", help="SSH private key.")] = None,
-    dry_run: Annotated[bool, Option("--dry-run", help="Print the SSH command without running it.")] = False,
+    identity_file: Annotated[Path | None, Option("-i", "--identity-file", help="Deprecated; ignored. Sessions authenticate with your MEGA token.")] = None,
+    dry_run: Annotated[bool, Option("--dry-run", help="Print the HTTP calls without opening a session.")] = False,
     auto: Annotated[bool, Option("--auto", help="Enable Dev Mode without prompting.")] = False,
     token: TokenOpt = None,
 ) -> None:
-    """SSH into a Space Dev Mode container."""
+    """Open a shell in a Space Dev Mode container over the authenticated Hub."""
     # Click stops option parsing once it reaches the variadic remote command.
     # Preserve the documented ``spaces ssh REPO --dry-run`` form by consuming
     # only recognized control options before the first remote argv item.
@@ -752,41 +749,34 @@ def spaces_ssh(
             remote_args.pop(0)
             continue
         if remote_args[0] in {"-i", "--identity-file"} and len(remote_args) >= 2:
-            identity_file = Path(remote_args[1])
             del remote_args[:2]
             continue
         break
-    api = _space_api(token)
-    info = api.space_info(repo_id)
-    if info.runtime is None or not info.runtime.dev_mode:
-        out.confirm(f"Dev Mode is disabled on '{repo_id}'. Enable it now?", yes=auto)
-        api.enable_space_dev_mode(repo_id)
-        runtime = api.wait_for_space(repo_id)
-        if _enum_value(runtime.stage) != "RUNNING":
-            raise CLIError(f"Space '{repo_id}' is not running (stage='{_enum_value(runtime.stage)}').")
+    client = MegaHubClient(token=token)
+    if not dry_run:
+        api = _space_api(token)
         info = api.space_info(repo_id)
-    if not info.subdomain:
-        raise CLIError(f"Space '{repo_id}' has no running Dev Mode endpoint yet.")
-    cloudflared = shutil.which("cloudflared") or "cloudflared"
-    host = os.environ.get("MEGA_SPACE_SSH_HOST", "ssh.mega.space")
-    if not all(part and part.replace("-", "").isalnum() for part in host.split(".")):
-        raise CLIError("MEGA_SPACE_SSH_HOST must be a valid hostname.")
-    request = base64.urlsafe_b64encode(json.dumps({
-        "repo_id": repo_id,
-        "command": remote_args,
-    }, separators=(",", ":")).encode()).decode().rstrip("=")
-    command = [
-        "ssh",
-        "-o", f"ProxyCommand={cloudflared} access ssh --hostname %h",
-        "-o", "RequestTTY=force",
-    ]
-    if identity_file is not None:
-        command.extend(["-i", str(identity_file.expanduser())])
-    command.extend([f"mega-spaces@{host}", request])
-    if dry_run:
-        click.echo(shlex.join(command))
-        return
-    raise SystemExit(subprocess.call(command))
+        if info.runtime is None or not info.runtime.dev_mode:
+            out.confirm(f"Dev Mode is disabled on '{repo_id}'. Enable it now?", yes=auto)
+            api.enable_space_dev_mode(repo_id)
+            runtime = api.wait_for_space(repo_id)
+            if _enum_value(runtime.stage) != "RUNNING":
+                raise CLIError(f"Space '{repo_id}' is not running (stage='{_enum_value(runtime.stage)}').")
+    payload: dict[str, Any] = {"repo_id": repo_id}
+    if remote_args:
+        payload["command"] = remote_args
+    cols, rows = terminal_size()
+    if cols is not None and rows is not None:
+        payload["cols"], payload["rows"] = cols, rows
+    raise SystemExit(run_shell_session(
+        endpoint=client.endpoint,
+        token=client.token,
+        session_path="/api/spaces/ssh-session",
+        stream_path="/api/spaces/ssh/stream",
+        input_path="/api/spaces/ssh/input",
+        payload=payload,
+        dry_run=dry_run,
+    ))
 
 
 @spaces_cli.command("hot-reload", examples=["mega spaces hot-reload username/my-space app.py -f app.py"])

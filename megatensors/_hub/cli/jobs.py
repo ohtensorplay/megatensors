@@ -1,16 +1,7 @@
 """Bounded native MEGA Jobs CLI commands."""
 
-import base64
-import json
-import os
-import shlex
-import shutil
-import subprocess
 from pathlib import Path
-from typing import Annotated
-from urllib.parse import urlsplit
-
-import click
+from typing import Annotated, Any
 
 from megatensors.hub import MegaHubClient
 
@@ -18,6 +9,7 @@ from megatensors._hub.errors import CLIError
 from ._cli_utils import TokenOpt, typer_factory
 from ._framework import Argument, Option
 from ._output import out
+from ._shell_session import run_shell_session, terminal_size
 from .job_schedules import schedules_cli
 from .job_uv import uv_cli
 from .jobs_support import job_environment_entries, job_record, job_volume_entries, key_value_entries, worker_errors_as_cli_errors
@@ -138,11 +130,11 @@ def jobs_inspect(
 def jobs_ssh(
     job_id: Annotated[str, Argument(help="Running Job ID created with --ssh or ssh=True.")],
     remote_command: Annotated[list[str] | None, Argument(help="Optional command to run instead of an interactive shell.")] = None,
-    identity_file: Annotated[Path | None, Option("-i", "--identity-file", help="SSH private key.")] = None,
-    dry_run: Annotated[bool, Option("--dry-run", help="Print the SSH command without running it.")] = False,
+    identity_file: Annotated[Path | None, Option("-i", "--identity-file", help="Deprecated; ignored. Sessions authenticate with your MEGA token.")] = None,
+    dry_run: Annotated[bool, Option("--dry-run", help="Print the HTTP calls without opening a session.")] = False,
     token: TokenOpt = None,
 ) -> None:
-    """SSH into a running Job through the shared Access-protected ingress."""
+    """Open a shell in a running Job over the authenticated Hub."""
     remote_args = list(remote_command or [])
     while remote_args:
         if remote_args[0] == "--dry-run":
@@ -150,36 +142,25 @@ def jobs_ssh(
             remote_args.pop(0)
             continue
         if remote_args[0] in {"-i", "--identity-file"} and len(remote_args) >= 2:
-            identity_file = Path(remote_args[1])
             del remote_args[:2]
             continue
         break
-    job = MegaHubClient(token=token).inspect_job(job_id)
-    ssh_url = job.status.ssh_url
-    if not ssh_url:
-        raise CLIError("Job SSH is available only while a Job created with --ssh is RUNNING.")
-    endpoint = urlsplit(ssh_url)
-    host = os.environ.get("MEGA_JOB_SSH_HOST") or endpoint.hostname
-    if endpoint.scheme != "ssh" or not host or not all(part and part.replace("-", "").isalnum() for part in host.split(".")):
-        raise CLIError("Job returned an invalid SSH endpoint; MEGA_JOB_SSH_HOST must be a valid hostname.")
-    request = base64.urlsafe_b64encode(json.dumps({
-        "kind": "job",
-        "job_id": job.id,
-        "command": remote_args,
-    }, separators=(",", ":")).encode()).decode().rstrip("=")
-    cloudflared = shutil.which("cloudflared") or "cloudflared"
-    command = [
-        "ssh",
-        "-o", f"ProxyCommand={cloudflared} access ssh --hostname %h",
-        "-o", "RequestTTY=force",
-    ]
-    if identity_file is not None:
-        command.extend(["-i", str(identity_file.expanduser())])
-    command.extend([f"{endpoint.username or 'mega-spaces'}@{host}", request])
-    if dry_run:
-        click.echo(shlex.join(command))
-        return
-    raise SystemExit(subprocess.call(command))
+    client = MegaHubClient(token=token)
+    payload: dict[str, Any] = {"job_id": job_id}
+    if remote_args:
+        payload["command"] = remote_args
+    cols, rows = terminal_size()
+    if cols is not None and rows is not None:
+        payload["cols"], payload["rows"] = cols, rows
+    raise SystemExit(run_shell_session(
+        endpoint=client.endpoint,
+        token=client.token,
+        session_path="/api/jobs/ssh-session",
+        stream_path="/api/jobs/ssh/stream",
+        input_path="/api/jobs/ssh/input",
+        payload=payload,
+        dry_run=dry_run,
+    ))
 
 
 @jobs_cli.command("logs", examples=["mega jobs logs <job-id>", "mega jobs logs --follow --tail 100 <job-id>"])

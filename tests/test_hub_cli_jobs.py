@@ -174,34 +174,23 @@ def test_scheduled_commands_use_hf_names_and_native_client_methods(monkeypatch):
     assert runner.invoke(job_schedules.schedules_cli, ["pause"]).exit_code != 0
 
 
-def test_jobs_ssh_dry_run_uses_the_returned_private_ingress(monkeypatch):
-    class FakeClient:
-        def __init__(self, *, token=None):
-            pass
-
-        def inspect_job(self, job_id):
-            assert job_id == "job-0123456789abcdef0123456789abcdef"
-            return SimpleNamespace(
-                id=job_id,
-                status=SimpleNamespace(ssh_url="ssh://mega-spaces@ssh.mega.space"),
-            )
-
-    monkeypatch.setattr(jobs, "MegaHubClient", FakeClient)
-    monkeypatch.setattr(jobs.shutil, "which", lambda name: "/usr/bin/cloudflared")
+def test_jobs_ssh_dry_run_prints_token_authenticated_http_calls(monkeypatch):
+    monkeypatch.setattr(
+        jobs,
+        "MegaHubClient",
+        lambda *, token: SimpleNamespace(endpoint="https://mega.test", token="test-token"),
+    )
     result = CliRunner().invoke(
         jobs.jobs_cli,
         ["ssh", "job-0123456789abcdef0123456789abcdef", "--dry-run", "python", "-V"],
     )
 
     assert result.exit_code == 0, result.output
-    command = shlex.split(result.output.strip())
-    assert command[-2] == "mega-spaces@ssh.mega.space"
-    payload = command[-1] + "=" * (-len(command[-1]) % 4)
-    assert json.loads(base64.urlsafe_b64decode(payload)) == {
-        "kind": "job",
-        "job_id": "job-0123456789abcdef0123456789abcdef",
-        "command": ["python", "-V"],
-    }
+    assert "POST https://mega.test/api/jobs/ssh-session" in result.output
+    assert "GET  https://mega.test/api/jobs/ssh/stream?ticket=<ticket>" in result.output
+    assert '"job_id":"job-0123456789abcdef0123456789abcdef"' in result.output
+    assert '"command":["python","-V"]' in result.output
+    assert "cloudflared" not in result.output
 
 
 def test_jobs_usage_has_stable_json_output(monkeypatch):

@@ -182,6 +182,9 @@ def test_update_check_refreshes_after_one_hour(monkeypatch, tmp_path):
     checked.touch()
     two_hours_ago = time.time() - 2 * 60 * 60
     os.utime(checked, (two_hours_ago, two_hours_ago))
+    # The shipped refresh window is 24h; this test drives the one-hour policy
+    # explicitly so a two-hour-old marker is considered stale.
+    monkeypatch.setattr(_cli_utils.constants, "CHECK_FOR_UPDATE_INTERVAL_SECONDS", 3600)
     hints: list[str] = []
     monkeypatch.setattr(_cli_utils.constants, "MEGA_HUB_DISABLE_UPDATE_CHECK", False)
     monkeypatch.setattr(

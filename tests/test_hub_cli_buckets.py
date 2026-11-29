@@ -28,7 +28,7 @@ def test_buckets_create_uses_mega_uri_and_hf_compatible_options(monkeypatch):
         ("init", "secret"),
         ("create", "acme/checkpoints", {"private": True, "region": "eu", "exist_ok": True}),
     ]
-    assert "Bucket created" in result.output
+    assert "uri=mega://buckets/acme/checkpoints" in result.output
 
 
 def test_buckets_list_supports_recursive_tree_output(monkeypatch):
